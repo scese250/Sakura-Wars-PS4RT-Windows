@@ -132,7 +132,8 @@ CameraMotion::CameraBasis CameraMotion::CurrentBasis() const noexcept {
     basis.position = {m[3], m[7], m[11]};
     basis.right = normalize({m[0], m[4], m[8]}, {1.0f, 0.0f, 0.0f});
     basis.up = normalize({m[1], m[5], m[9]}, {0.0f, 1.0f, 0.0f});
-    basis.forward = normalize({-m[2], -m[6], -m[10]}, {0.0f, 0.0f, -1.0f});
+    // PS4RT cameras (SakuraScene / Ps4RtCamera) use +Z forward in view space.
+    basis.forward = normalize({m[2], m[6], m[10]}, {0.0f, 0.0f, 1.0f});
     return basis;
 }
 

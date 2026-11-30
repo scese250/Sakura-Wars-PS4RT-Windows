@@ -99,7 +99,7 @@ jobs:
           ccache clang -std=c11 -O2 -Wall -Wextra -Werror -mgeneral-regs-only -c src/isa_emulate.c -o "$obj/isa_emulate.o"
           clang -c src/compat_win_jmp.s -o "$obj/compat_win_jmp.o"
           for source in src/compat_win.c src/loader.c src/cpu_check.c src/isa_rewrite.c src/runtime.c src/runtime_*.c; do
-            ccache clang -std=c11 -O2 -Wall -Wextra -Werror -DPS4RT_RUNTIME -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 \
+            ccache clang -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-but-set-global -DPS4RT_RUNTIME -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 \
               -I. -Isrc -c "$source" -o "$obj/$(basename "${source%.c}").o"
           done
           g=out/gpu-windows

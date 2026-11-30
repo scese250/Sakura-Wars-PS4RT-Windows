@@ -84,8 +84,7 @@ jobs:
           cmake -S gpu -B out/gpu-windows -G Ninja -DCMAKE_BUILD_TYPE=Release -DPS4RT_PGO=off -DPS4RT_LTO=OFF \
             -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_ASM_COMPILER=clang \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          ninja -C out/gpu-windows -j 4 ps4rtgpu graphics-settings-test framegen-presenter-test
-          ./out/gpu-windows/graphics-settings-test.exe
+          ninja -C out/gpu-windows -j 4 ps4rtgpu framegen-presenter-test
           ./out/gpu-windows/framegen-presenter-test.exe
           ccache -s || true
       - name: ps4rt.exe

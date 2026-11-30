@@ -1,20 +1,13 @@
 name: Build and release
 
-# Compiles bin/ps4rt.exe from this branch with MSYS2 CLANG64 (the commands of
-# scripts/build_windows.sh, natively), puts it with the DLLs it needs into the player archive of
-# windows-1.1.4 (launcher and everything else unchanged), and publishes the result as a
-# pre-release windows-1.1.5-pause.N (branch sakura-1.2: windows-1.2.1-rc.N): Crowbar offers it like any runtime version.
-# By hand (Actions > Build and release > Run workflow) with a version: windows-VERSION, a release
-# when VERSION has no suffix (1.1.5), a pre-release otherwise (1.1.6-rc.1). That one compiles
-# nothing: it ships bin/ as committed in the branch (the binaries of the tested pre-release).
 on:
   push:
-    branches: ["crowbar-pause", "sakura-1.2"]
+    branches: ["fsr-framegen", "crowbar-pause", "sakura-1.2"]
   workflow_dispatch:
     inputs:
       version:
-        description: "Version, without the windows- prefix (e.g. 1.1.5)"
-        required: true
+        description: "Optional release version without windows- prefix (leave empty to build artifact)"
+        required: false
 
 permissions:
   contents: write
@@ -28,8 +21,10 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     env:
-      VERSION: ${{ inputs.version || (github.ref_name == 'sakura-1.2' && format('1.2.1-rc.{0}', github.run_number)) || format('1.1.5-pause.{0}', github.run_number) }}
+      VERSION: ${{ inputs.version || (github.ref_name == 'sakura-1.2' && format('1.2.1-rc.{0}', github.run_number)) || format('{0}.{1}', github.ref_name, github.run_number) }}
       BASE: windows-1.1.5
+      CCACHE_DIR: D:\a\_temp\ccache
+      CCACHE_MAXSIZE: 1G
     defaults:
       run:
         shell: msys2 {0}
@@ -40,6 +35,13 @@ jobs:
           git config --system core.longpaths true
           git config --system core.autocrlf false
       - uses: actions/checkout@v4
+      - name: Cache MSYS2 packages
+        uses: actions/cache@v4
+        with:
+          path: C:\msys64\var\cache\pacman\pkg
+          key: msys2-clang64-${{ hashFiles('.github/workflows/test-build.yml') }}
+          restore-keys: |
+            msys2-clang64-
       - uses: msys2/setup-msys2@v2
         with:
           msystem: CLANG64
@@ -50,6 +52,7 @@ jobs:
             zip
             unzip
             mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-ccache
             mingw-w64-clang-x86_64-cmake
             mingw-w64-clang-x86_64-ninja
             mingw-w64-clang-x86_64-pkgconf
@@ -64,38 +67,71 @@ jobs:
             mingw-w64-clang-x86_64-zydis
             mingw-w64-clang-x86_64-vulkan-memory-allocator
             mingw-w64-clang-x86_64-spirv-headers
-      - name: GPU library
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: D:\a\_temp\ccache
+          key: ccache-clang64-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            ccache-clang64-${{ github.ref_name }}-
+            ccache-clang64-
+      - name: GPU library and unit tests
         if: ${{ !inputs.version }}
         run: |
+          mkdir -p /d/a/_temp/ccache
+          export CCACHE_DIR=/d/a/_temp/ccache
+          ccache -z || true
           cmake -S gpu -B out/gpu-windows -G Ninja -DCMAKE_BUILD_TYPE=Release -DPS4RT_PGO=off -DPS4RT_LTO=OFF \
-            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_ASM_COMPILER=clang
-          ninja -C out/gpu-windows -j 4 ps4rtgpu
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_ASM_COMPILER=clang \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          ninja -C out/gpu-windows -j 4 ps4rtgpu graphics-settings-test framegen-presenter-test
+          ./out/gpu-windows/graphics-settings-test.exe
+          ./out/gpu-windows/framegen-presenter-test.exe
+          ccache -s || true
       - name: ps4rt.exe
         if: ${{ !inputs.version }}
         run: |
+          export CCACHE_DIR=/d/a/_temp/ccache
           obj=out/ps4rt-windows
           mkdir -p "$obj/atrac9"
           for source in third_party/LibAtrac9/C/src/*.c; do
-            clang -std=c99 -O2 -w -c "$source" -o "$obj/atrac9/$(basename "${source%.c}").o"
+            ccache clang -std=c99 -O2 -w -c "$source" -o "$obj/atrac9/$(basename "${source%.c}").o"
           done
-          clang -std=c11 -O2 -Wall -Wextra -Werror -mgeneral-regs-only -c src/isa_emulate.c -o "$obj/isa_emulate.o"
+          ccache clang -std=c11 -O2 -Wall -Wextra -Werror -mgeneral-regs-only -c src/isa_emulate.c -o "$obj/isa_emulate.o"
           clang -c src/compat_win_jmp.s -o "$obj/compat_win_jmp.o"
           for source in src/compat_win.c src/loader.c src/cpu_check.c src/isa_rewrite.c src/runtime.c src/runtime_*.c; do
-            clang -std=c11 -O2 -Wall -Wextra -Werror -DPS4RT_RUNTIME -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 \
+            ccache clang -std=c11 -O2 -Wall -Wextra -Werror -DPS4RT_RUNTIME -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 \
               -I. -Isrc -c "$source" -o "$obj/$(basename "${source%.c}").o"
           done
           g=out/gpu-windows
           clang++ -O2 -o out/ps4rt.exe "$obj"/*.o "$obj"/atrac9/*.o \
             -L$g -lps4rtgpu \
-            -L$g/third_party/fsr-vulkan -lffx_vulkan_portable -lffx_vulkan_fsr3_vk_backend_1_1_4 \
-              -lffx_vulkan_fsr3_host_1_1_4 -lffx_vulkan_fsr4_v07_vulkan -lffx_vulkan_fsr4_v07_assets \
+            -L$g/third_party/fsr-vulkan -lffx_vulkan_portable -lffx_vulkan_framegeneration_presenter_policy \
+              -lffx_vulkan_fsr3_vk_backend_1_1_4 -lffx_vulkan_fsr3_host_1_1_4 \
+              -lffx_vulkan_fsr4_v07_vulkan -lffx_vulkan_fsr4_v07_assets \
             -L$g/third_party/sirit/src -lsirit \
             -L$g/third_party/miniz -lminiz \
             -lvulkan-1 -lSDL3 -lavformat -lavcodec -lavutil -lswscale -lswresample -lxxhash -lZydis \
             -lbcrypt -lws2_32 -lshell32 -luser32 -lwinpthread -lpdh \
             -Wl,--disable-high-entropy-va
           ls -l out/ps4rt.exe
+      - name: Stage runtime artifact
+        if: ${{ !inputs.version }}
+        run: |
+          mkdir -p artifact/bin artifact/launcher
+          cp -f out/ps4rt.exe artifact/bin/ps4rt.exe
+          ldd out/ps4rt.exe | awk '/clang64/ {print $3}' | sort -u | while read -r dll; do cp -f "$dll" artifact/bin/; done
+          cp -f launcher/index.html launcher/launcher_host.py artifact/launcher/
+          (cd artifact && sha256sum bin/ps4rt.exe > SHA256SUMS.txt && cat SHA256SUMS.txt)
+      - name: Upload runtime artifact
+        if: ${{ !inputs.version }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ps4rt-windows-${{ env.VERSION }}
+          path: artifact/
+          retention-days: 30
       - name: Player archive
+        if: ${{ inputs.version }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -103,25 +139,21 @@ jobs:
           mkdir -p dist base
           gh release download "$BASE" -p '*.zip' -D dl
       - name: Runtime and the DLLs it needs
+        if: ${{ inputs.version }}
         run: |
           (cd base && unzip -q ../dl/*.zip)
           exe=$(find base -path '*bin/ps4rt.exe' | head -1)
           [[ -n $exe ]] || { echo "no bin/ps4rt.exe in $BASE"; exit 1; }
           bin=$(dirname "$exe")
-          if [[ -n "${{ inputs.version }}" ]]; then
-            cp -f bin/* "$bin/"
-          else
-            cp -f out/ps4rt.exe "$bin/ps4rt.exe"
-            ldd out/ps4rt.exe | awk '/clang64/ {print $3}' | sort -u | while read -r dll; do cp -f "$dll" "$bin/"; done
-          fi
-          # The scripts and FSR 4 shaders of this branch (Sakura Wars 1.2 changed both).
+          cp -f bin/* "$bin/"
           root=$(dirname "$bin")
-          git ls-files scripts fsr4_shaders | while read -r f; do mkdir -p "$root/$(dirname "$f")"; cp -f "$f" "$root/$f"; done
+          git ls-files scripts fsr4_shaders launcher | while read -r f; do mkdir -p "$root/$(dirname "$f")"; cp -f "$f" "$root/$f"; done
           name=Kagekidan-windows-$VERSION
           top=$(ls base)
           if [[ $(ls base | wc -l) == 1 && -d base/$top && $top == Kagekidan* ]]; then mv "base/$top" "base/$name"; (cd base && zip -qr -9 "../dist/$name.zip" "$name"); else (cd base && zip -qr -9 "../dist/$name.zip" .); fi
           (cd dist && sha256sum "$name.zip" > "$name.zip.sha256" && cat "$name.zip.sha256")
       - name: Publish
+        if: ${{ inputs.version }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -133,6 +165,6 @@ jobs:
           if [[ -f packaging/release-notes.md && -z ${pre[*]} ]]; then
             sed -e "s/@SHA256@/$sha/" -e "s/@VERSION@/$VERSION/" packaging/release-notes.md > notes.md
           else
-            printf '%s with a runtime built from branch %s (%s): pause from Crowbar'"'"'s Guide menu (crowbar-sdk 1.2). The launcher is unchanged.\n\nSHA-256: %s\n' "$BASE" "$GITHUB_REF_NAME" "${GITHUB_SHA:0:7}" "$sha" > notes.md
+            printf '%s with a runtime built from branch %s (%s).\n\nSHA-256: %s\n' "$BASE" "$GITHUB_REF_NAME" "${GITHUB_SHA:0:7}" "$sha" > notes.md
           fi
           gh release create "$TAG" dist/* --target "$GITHUB_SHA" "${pre[@]}" --title "Kagekidan $TAG" --notes-file notes.md

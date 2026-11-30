@@ -200,8 +200,10 @@ void TemporalUpscaler::BeforeDisplay() {
                 fsr1_idle ? "FSR 1 only upscales and sharpens: at Native output with Sharpening at "
                             "0% the original image is shown."
                           : "FSR is waiting for a 3D scene; original rendering is active.";
+        CaptureFrameGenInputs();
         return;
     }
+    CaptureFrameGenInputs();
 }
 
 bool TemporalUpscaler::OnFrameStart() {
@@ -306,6 +308,8 @@ bool TemporalUpscaler::OnFrameStart() {
     snapshot_taken = false;
     opaque_valid = false;
     mask_ready = false;
+    fg_hudless_ready = false;
+    fg_motion_recorded_this_frame = false;
     // Halton(2, 3); the menu or toggle 1 << 25 disables it.
     if (!jitter_on) {
         jitter = {};
@@ -1802,7 +1806,10 @@ void TemporalUpscaler::RunScaled() {
             all, vk::AccessFlagBits2::eNone, vk::ImageLayout::eGeneral,
             vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite);
     const bool spatial = Ps4RtSettings::Get().upscaler == Ps4RtSettings::UpscalerFsr1;
-    if (!spatial) camera_motion.RecordMotion(cmdbuf, depth_view, *motion_view, w, h);
+    if (!spatial) {
+        camera_motion.RecordMotion(cmdbuf, depth_view, *motion_view, w, h);
+        fg_motion_recorded_this_frame = true;
+    }
     barrier(vk::Image(motion_image), vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eGeneral,
             vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
             vk::ImageLayout::eGeneral, all, vk::AccessFlagBits2::eShaderRead);
@@ -1868,6 +1875,7 @@ void TemporalUpscaler::RunScaled() {
                     vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eBlit,
                     vk::AccessFlagBits2::eTransferWrite, vk::ImageLayout::eGeneral,
                     vk::PipelineStageFlagBits2::eColorAttachmentOutput, color_access);
+            SnapshotHudlessForFrameGen(cmdbuf, ow, oh);
             reset = false;
             dispatched_last_frame = true;
             
@@ -1948,6 +1956,9 @@ void TemporalUpscaler::RunScaled() {
     barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eGeneral, all,
             rw, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eColorAttachmentOutput,
             color_access);
+    if (ok) {
+        SnapshotHudlessForFrameGen(cmdbuf, ow, oh);
+    }
 
     done_this_frame = true; // the UI is not jittered
     if (ok) {
@@ -2589,6 +2600,203 @@ bool TemporalUpscaler::RecordFsr1(vk::CommandBuffer cmdbuf, vk::ImageView color,
     }};
     cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(after.size()),
                              .pImageMemoryBarriers = after.data()});
+    return true;
+}
+
+void TemporalUpscaler::ReleaseFrameGenResources() {
+    if (!fg_motion_image && !fg_hudless_image) {
+        return;
+    }
+    scheduler.Finish();
+    fg_motion_view.reset();
+    fg_motion_image.Destroy();
+    fg_motion_width = fg_motion_height = 0;
+    fg_hudless_image.Destroy();
+    fg_hudless_width = fg_hudless_height = 0;
+    fg_hudless_ready = false;
+}
+
+void TemporalUpscaler::SnapshotHudlessForFrameGen(vk::CommandBuffer cmdbuf, u32 ow, u32 oh) {
+    fg_hudless_ready = false;
+    if (!Ps4RtSettings::Get().frame_gen || !ui_image || ow == 0 || oh == 0) {
+        return;
+    }
+    const auto device = instance.GetDevice();
+    if (!fg_hudless_image || fg_hudless_width != ow || fg_hudless_height != oh) {
+        scheduler.Finish();
+        fg_hudless_image.Destroy();
+        fg_hudless_image = VideoCore::UniqueImage(device, instance.GetAllocator());
+        fg_hudless_image.Create(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = vk::Format::eR8G8B8A8Unorm,
+            .extent = {ow, oh, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc |
+                     vk::ImageUsageFlagBits::eSampled,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        });
+        fg_hudless_width = ow;
+        fg_hudless_height = oh;
+    }
+    const std::array<vk::ImageMemoryBarrier2, 2> pre{{
+        {.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+         .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eMemoryRead,
+         .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
+         .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+         .oldLayout = vk::ImageLayout::eGeneral,
+         .newLayout = vk::ImageLayout::eGeneral,
+         .image = vk::Image(ui_image),
+         .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}},
+        {.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+         .srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+         .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
+         .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+         .oldLayout = vk::ImageLayout::eUndefined,
+         .newLayout = vk::ImageLayout::eGeneral,
+         .image = vk::Image(fg_hudless_image),
+         .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}},
+    }};
+    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(pre.size()),
+                             .pImageMemoryBarriers = pre.data()});
+    cmdbuf.copyImage(vk::Image(ui_image), vk::ImageLayout::eGeneral, vk::Image(fg_hudless_image),
+                     vk::ImageLayout::eGeneral,
+                     vk::ImageCopy{.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                                   .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                                   .extent = {ow, oh, 1}});
+    const vk::ImageMemoryBarrier2 post{
+        .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead,
+        .oldLayout = vk::ImageLayout::eGeneral,
+        .newLayout = vk::ImageLayout::eGeneral,
+        .image = vk::Image(fg_hudless_image),
+        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+    };
+    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &post});
+    fg_hudless_ready = true;
+}
+
+void TemporalUpscaler::CaptureFrameGenInputs() {
+    fg_inputs = {};
+    if (!Ps4RtSettings::Get().frame_gen) {
+        ReleaseFrameGenResources();
+        return;
+    }
+    if (!camera_motion.Ready() || !camera_motion.HasCurrentCamera()) {
+        return;
+    }
+    auto& depth = texture_cache.GetImage(camera_motion.Depth());
+    const u32 depth_w = depth.info.size.width;
+    const u32 depth_h = depth.info.size.height;
+    if (depth_w == 0 || depth_h == 0) {
+        return;
+    }
+    const auto [w, h] = SceneSize(depth_w, depth_h);
+    if (w == 0 || h == 0) {
+        return;
+    }
+
+    vk::Image selected_motion{};
+    if (fg_motion_recorded_this_frame && motion_image && width == w && height == h) {
+        selected_motion = vk::Image(motion_image);
+    } else {
+        const auto device = instance.GetDevice();
+        if (!fg_motion_image || fg_motion_width != w || fg_motion_height != h) {
+            scheduler.Finish();
+            fg_motion_view.reset();
+            fg_motion_image.Destroy();
+            fg_motion_image = VideoCore::UniqueImage(device, instance.GetAllocator());
+            fg_motion_image.Create(vk::ImageCreateInfo{
+                .imageType = vk::ImageType::e2D,
+                .format = vk::Format::eR16G16Sfloat,
+                .extent = {w, h, 1},
+                .mipLevels = 1,
+                .arrayLayers = 1,
+                .samples = vk::SampleCountFlagBits::e1,
+                .tiling = vk::ImageTiling::eOptimal,
+                .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
+                .initialLayout = vk::ImageLayout::eUndefined,
+            });
+            fg_motion_view = Check(device.createImageViewUnique({
+                .image = vk::Image(fg_motion_image),
+                .viewType = vk::ImageViewType::e2D,
+                .format = vk::Format::eR16G16Sfloat,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+            }));
+            fg_motion_width = w;
+            fg_motion_height = h;
+        }
+        scheduler.EndRendering();
+        runtime.Transit(&depth, vk::ImageLayout::eGeneral,
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead);
+        runtime.FlushBarriers();
+        const auto cmdbuf = scheduler.CommandBuffer();
+        const vk::ImageMemoryBarrier2 to_write{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .image = vk::Image(fg_motion_image),
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        };
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_write});
+        const vk::ImageView depth_view =
+            CachedView(depth, depth.info.pixel_format, vk::ImageAspectFlagBits::eDepth);
+        camera_motion.RecordMotion(cmdbuf, depth_view, *fg_motion_view, w, h);
+        const vk::ImageMemoryBarrier2 to_read{
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+            .oldLayout = vk::ImageLayout::eGeneral,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .image = vk::Image(fg_motion_image),
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        };
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_read});
+        selected_motion = vk::Image(fg_motion_image);
+    }
+
+    const float sign = Ps4RtToggle::Disabled(1u << 26) ? -1.0f : 1.0f;
+    fg_inputs.valid = true;
+    fg_inputs.depth_image = depth.image;
+    fg_inputs.depth_format = depth.info.pixel_format;
+    fg_inputs.depth_usage = depth.usage_flags;
+    fg_inputs.depth_width = depth_w;
+    fg_inputs.depth_height = depth_h;
+    fg_inputs.motion_image = selected_motion;
+    fg_inputs.render_width = w;
+    fg_inputs.render_height = h;
+    if (fg_hudless_ready && fg_hudless_image) {
+        fg_inputs.hudless_image = vk::Image(fg_hudless_image);
+        fg_inputs.hudless_format = vk::Format::eR8G8B8A8Unorm;
+        fg_inputs.hudless_width = fg_hudless_width;
+        fg_inputs.hudless_height = fg_hudless_height;
+    }
+    fg_inputs.jitter = {sign * jitter[0], sign * jitter[1]};
+    fg_inputs.depth_inverted = camera_motion.DepthInverted();
+    fg_inputs.reset = reset || !camera_motion.HasPreviousCamera();
+    fg_inputs.near_plane = camera_motion.Near();
+    fg_inputs.far_plane =
+        Ps4RtSettings::Get().CompactGraphicsMenu() ? camera_motion.Far() : 3000.0f;
+    fg_inputs.vertical_fov = camera_motion.VerticalFov();
+    fg_inputs.camera_basis = camera_motion.CurrentBasis();
+}
+
+bool TemporalUpscaler::TakeFrameGenInputs(FrameGenInputs& out) {
+    if (!fg_inputs.valid) {
+        out = {};
+        return false;
+    }
+    out = fg_inputs;
+    fg_inputs = {};
     return true;
 }
 

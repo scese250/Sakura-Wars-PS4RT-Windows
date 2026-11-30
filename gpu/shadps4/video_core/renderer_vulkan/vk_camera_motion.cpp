@@ -115,6 +115,27 @@ float CameraMotion::Near() const noexcept {
                            : -current.proj[3] / current.proj[2];
 }
 
+CameraMotion::CameraBasis CameraMotion::CurrentBasis() const noexcept {
+    CameraBasis basis{};
+    if (!current.valid) {
+        return basis;
+    }
+    const auto normalize = [](std::array<float, 3> v, std::array<float, 3> fallback) {
+        const float len2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+        if (!std::isfinite(len2) || len2 < 1e-12f) {
+            return fallback;
+        }
+        const float inv = 1.0f / std::sqrt(len2);
+        return std::array<float, 3>{v[0] * inv, v[1] * inv, v[2] * inv};
+    };
+    const auto& m = current.inv_view;
+    basis.position = {m[3], m[7], m[11]};
+    basis.right = normalize({m[0], m[4], m[8]}, {1.0f, 0.0f, 0.0f});
+    basis.up = normalize({m[1], m[5], m[9]}, {0.0f, 1.0f, 0.0f});
+    basis.forward = normalize({-m[2], -m[6], -m[10]}, {0.0f, 0.0f, -1.0f});
+    return basis;
+}
+
 std::array<std::array<float, 4>, 3> CameraMotion::TaaDepthParameters() const noexcept {
     const auto transform = Multiply(previous.view, current.inv_view);
     return {current.proj, previous.proj,

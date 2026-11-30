@@ -16,6 +16,7 @@
 #include "ps4rt_screenshot.h"
 #include "ps4rt_settings.h"
 #include "ps4rt_graphics.h"
+#include "video_core/renderer_vulkan/vk_frame_generator.h"
 #include "video_core/renderer_vulkan/vk_temporal_upscaler.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 
@@ -343,6 +344,7 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
       draw_scheduler{instance, true}, present_scheduler{instance}, flip_scheduler{instance},
       swapchain{instance, window}, runtime{instance, draw_scheduler},
       rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, runtime, liverpool)},
+      frame_generator{std::make_unique<FrameGenerator>(instance, draw_scheduler)},
       texture_cache{rasterizer->GetTextureCache()} {
     const u32 num_images = swapchain.GetImageCount();
     const vk::Device device = instance.GetDevice();
@@ -406,7 +408,12 @@ Presenter::~Presenter() {
     Check(flip_scheduler.CommandBuffer().reset());
 
     const vk::Device device = instance.GetDevice();
+    frame_generator.reset();
     for (auto& frame : present_frames) {
+        if (frame.generated_image) {
+            vmaDestroyImage(instance.GetAllocator(), frame.generated_image,
+                            frame.generated_allocation);
+        }
         vmaDestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
         device.destroyImageView(frame.image_view);
         device.destroyFence(frame.present_done);
@@ -424,6 +431,13 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
     }
     if (frame->image) {
         vmaDestroyImage(instance.GetAllocator(), frame->image, frame->allocation);
+    }
+    if (frame->generated_image) {
+        vmaDestroyImage(instance.GetAllocator(), frame->generated_image,
+                        frame->generated_allocation);
+        frame->generated_image = vk::Image{};
+        frame->generated_allocation = {};
+        frame->generated_format = vk::Format::eUndefined;
     }
 
     const vk::Format format = swapchain.GetSurfaceFormat().format;
@@ -480,6 +494,57 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
 
     frame->is_hdr = swapchain.GetHDR();
     frame->format = format;
+}
+
+void Presenter::EnsureGeneratedImage(Frame* frame) {
+    const vk::Format out_format = frame_generator->OutputFormat(frame->is_hdr);
+    if (frame->generated_image && frame->generated_format == out_format) {
+        return;
+    }
+    if (frame->generated_image) {
+        vmaDestroyImage(instance.GetAllocator(), frame->generated_image,
+                        frame->generated_allocation);
+        frame->generated_image = vk::Image{};
+        frame->generated_allocation = {};
+    }
+    const vk::ImageCreateInfo image_info = {
+        .imageType = vk::ImageType::e2D,
+        .format = out_format,
+        .extent = {frame->width, frame->height, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = vk::SampleCountFlagBits::e1,
+        .tiling = vk::ImageTiling::eOptimal,
+        .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage |
+                 vk::ImageUsageFlagBits::eTransferSrc,
+        .initialLayout = vk::ImageLayout::eUndefined,
+    };
+    const VmaAllocationCreateInfo alloc_info = {
+        .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
+        .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+    };
+    VkImage unsafe_image{};
+    VkImageCreateInfo unsafe_ci = static_cast<VkImageCreateInfo>(image_info);
+    VkResult res = vmaCreateImage(instance.GetAllocator(), &unsafe_ci, &alloc_info, &unsafe_image,
+                                  &frame->generated_allocation, nullptr);
+    if (res == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+        VmaAllocationCreateInfo fallback_ci = alloc_info;
+        fallback_ci.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+        fallback_ci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+        res = vmaCreateImage(instance.GetAllocator(), &unsafe_ci, &fallback_ci, &unsafe_image,
+                             &frame->generated_allocation, nullptr);
+    }
+    if (res != VK_SUCCESS) {
+        LOG_ERROR(Render_Vulkan, "FrameGen: failed allocating output image ({})",
+                  vk::to_string(vk::Result{res}));
+        frame->generated_image = vk::Image{};
+        frame->generated_allocation = {};
+        frame->generated_format = vk::Format::eUndefined;
+        return;
+    }
+    frame->generated_image = vk::Image{unsafe_image};
+    frame->generated_format = out_format;
+    SetObjectName(instance.GetDevice(), frame->generated_image, "FrameGen image #{}", frame->id);
 }
 
 Frame* Presenter::PrepareLastFrame() {
@@ -684,6 +749,27 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         };
         cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &restore_display});
     }
+
+    frame->has_generated = false;
+    frame->generated_reset = false;
+    if (graphics.frame_gen && frame_generator && frame_generator->IsSupported()) {
+        TemporalUpscaler::FrameGenInputs fg_inputs{};
+        if (rasterizer->GetUpscaler().TakeFrameGenInputs(fg_inputs)) {
+            EnsureGeneratedImage(frame);
+            if (frame->generated_image) {
+                draw_scheduler.EndRendering();
+                const auto fg_res = frame_generator->Record(
+                    cmdbuf, fg_inputs, frame->image, frame->format, frame->width, frame->height,
+                    frame->is_hdr, frame->generated_image, frame->generated_format);
+                frame->has_generated = fg_res.dispatched;
+                frame->generated_reset = fg_res.reset;
+            }
+        } else {
+            frame_generator->OnSkippedFrame();
+        }
+    } else if (frame_generator) {
+        frame_generator->Shutdown();
+    }
     
     
     
@@ -848,6 +934,110 @@ void Presenter::PresentLoadingFrame() {
     present_scheduler.Finish();
 }
 
+void Presenter::RecordPresentSlot(vk::CommandBuffer cmdbuf, vk::Image src_image, u32 src_width,
+                                  u32 src_height, vk::Image swapchain_image,
+                                  vk::ImageView swapchain_view, vk::Extent2D extent,
+                                  const Frame* screenshot_frame) {
+    SetExpectedGameSize(s32(extent.width), s32(extent.height));
+    const vk::ImageSubresourceRange color_range{
+        .aspectMask = vk::ImageAspectFlagBits::eColor,
+        .baseMipLevel = 0,
+        .levelCount = 1,
+        .baseArrayLayer = 0,
+        .layerCount = VK_REMAINING_ARRAY_LAYERS,
+    };
+    const std::array pre_barriers{
+        vk::ImageMemoryBarrier{
+            .srcAccessMask = vk::AccessFlagBits::eNone,
+            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eTransferDstOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = swapchain_image,
+            .subresourceRange = color_range,
+        },
+        vk::ImageMemoryBarrier{
+            .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite |
+                             vk::AccessFlagBits::eShaderWrite,
+            .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+            .oldLayout = vk::ImageLayout::eGeneral,
+            .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = src_image,
+            .subresourceRange = color_range,
+        },
+    };
+    cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                           vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
+                           {}, {}, pre_barriers);
+    const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
+    cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black, color_range);
+    const vk::MemoryBarrier clear_done{
+        .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+        .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+    };
+    cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
+                           vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
+
+    cmdbuf.blitImage(src_image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
+                     vk::ImageLayout::eTransferDstOptimal,
+                     MakeImageBlitFit(src_width, src_height, extent.width, extent.height),
+                     vk::Filter::eLinear);
+    if (screenshot_frame && Ps4RtScreenshot::Consume() != 0) {
+        CaptureScreenshot(instance, present_scheduler, cmdbuf, *screenshot_frame,
+                          Ps4RtScreenshot::TakeName());
+    }
+    // ps4rt: the settings menu / FPS counter over the frame, at display resolution.
+    const bool overlay = Ps4RtOverlay::Visible();
+    const std::array post_barriers{
+        vk::ImageMemoryBarrier{
+            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .dstAccessMask = overlay ? vk::AccessFlagBits::eColorAttachmentRead |
+                                           vk::AccessFlagBits::eColorAttachmentWrite
+                                     : vk::AccessFlagBits::eNone,
+            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+            .newLayout = overlay ? vk::ImageLayout::eColorAttachmentOptimal
+                                 : vk::ImageLayout::ePresentSrcKHR,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = swapchain_image,
+            .subresourceRange = color_range,
+        },
+        vk::ImageMemoryBarrier{
+            .srcAccessMask = vk::AccessFlagBits::eTransferRead,
+            .dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite |
+                             vk::AccessFlagBits::eShaderWrite,
+            .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = src_image,
+            .subresourceRange = color_range,
+        },
+    };
+    cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                           vk::PipelineStageFlagBits::eAllCommands,
+                           vk::DependencyFlagBits::eByRegion, {}, {}, post_barriers);
+    if (overlay) {
+        Ps4RtOverlay::Render(cmdbuf, swapchain_view, extent);
+        const vk::ImageMemoryBarrier to_present{
+            .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+            .dstAccessMask = vk::AccessFlagBits::eNone,
+            .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .newLayout = vk::ImageLayout::ePresentSrcKHR,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = swapchain_image,
+            .subresourceRange = color_range,
+        };
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
+                               vk::PipelineStageFlagBits::eBottomOfPipe,
+                               vk::DependencyFlagBits::eByRegion, {}, {}, to_present);
+    }
+}
+
 void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame) {
     // Free the frame for reuse
     const auto free_frame = [&] {
@@ -866,10 +1056,73 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         return;
     }
 
-    // Recreate the swapchain if the window was resized.
+    // Recreate the swapchain if the window was resized or VSync/FrameGen changed.
     swapchain.UpdateVsync();
     if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight()) {
         swapchain.Recreate(window.GetWidth(), window.GetHeight());
+    }
+
+    // ps4rt: FSR 3.1 Frame Generation two-slot (generated -> real) presentation path.
+    if (frame->has_generated && frame->generated_image && !is_reusing_frame && is_game_frame &&
+        swapchain.IsFrameGenActive() && swapchain.GetImageCount() >= 2) {
+        FfxVkFrameGenerationAcquiredPair pair{};
+        const bool pair_ok = swapchain.AcquirePair(pair);
+        FfxVkFrameGenerationPresentPlan plan{};
+        const bool plan_ok = ffxVkFrameGenerationBuildPresentPlan(
+            &pair, true, frame->generated_reset, &plan);
+        if (plan_ok && plan.slotCount > 0) {
+            const auto reset_result = instance.GetDevice().resetFences(frame->present_done);
+            ASSERT_MSG(reset_result == vk::Result::eSuccess,
+                       "Unexpected error resetting present done fence: {}",
+                       vk::to_string(reset_result));
+            auto& scheduler = present_scheduler;
+            const vk::Extent2D extent = swapchain.GetExtent();
+            bool recreate_after = !pair_ok;
+            for (u32 s = 0; s < plan.slotCount; ++s) {
+                const auto& slot = plan.slots[s];
+                const vk::Image src_img =
+                    slot.useInterpolatedScene ? frame->generated_image : frame->image;
+                const Frame* ss_frame = slot.useInterpolatedScene ? nullptr : frame;
+                const auto cmdbuf = scheduler.CommandBuffer();
+                if (EmulatorSettings.IsVkHostMarkersEnabled()) {
+                    cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
+                        .pLabelName = slot.useInterpolatedScene ? "Present (FSR3 FG)" : "Present",
+                    });
+                }
+                RecordPresentSlot(cmdbuf, src_img, frame->width, frame->height,
+                                  swapchain.ImageAt(slot.imageIndex),
+                                  swapchain.ImageViewAt(slot.imageIndex), extent, ss_frame);
+                if (EmulatorSettings.IsVkHostMarkersEnabled()) {
+                    cmdbuf.endDebugUtilsLabelEXT();
+                }
+                SubmitInfo info{};
+                info.AddWait(vk::Semaphore{slot.imageAvailableSemaphore});
+                if (s == 0) {
+                    info.AddWait(frame->ready_semaphore, frame->ready_tick);
+                }
+                info.AddSignal(swapchain.GetPresentReadySemaphoreAt(slot.imageIndex));
+                if (s + 1 == plan.slotCount) {
+                    info.AddSignal(frame->present_done);
+                }
+                scheduler.Flush(info);
+                {
+                    std::scoped_lock submit_lock{Scheduler::submit_mutex};
+                    if (!swapchain.PresentImage(slot.imageIndex)) {
+                        recreate_after = true;
+                    }
+                }
+                DebugState.IncFlipFrameNum();
+            }
+            if (recreate_after && window.GetWidth() != 0 && window.GetHeight() != 0) {
+                swapchain.Recreate(window.GetWidth(), window.GetHeight());
+            }
+            free_frame();
+            return;
+        }
+        // Invalid/stranded pair: recreate swapchain and fall through to single-frame present.
+        if (window.GetWidth() != 0 && window.GetHeight() != 0) {
+            swapchain.Recreate(window.GetWidth(), window.GetHeight());
+        }
     }
 
     if (!swapchain.AcquireNextImage()) {
@@ -890,7 +1143,6 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                "Unexpected error resetting present done fence: {}", vk::to_string(reset_result));
 
     // ps4rt: the game frame is blitted (letterboxed) straight into the swapchain image.
-    const vk::Image swapchain_image = swapchain.Image();
     auto& scheduler = present_scheduler;
     const auto cmdbuf = scheduler.CommandBuffer();
 
@@ -900,104 +1152,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         });
     }
 
-    {
-        const vk::Extent2D extent = swapchain.GetExtent();
-        SetExpectedGameSize(s32(extent.width), s32(extent.height));
-        const vk::ImageSubresourceRange color_range{
-            .aspectMask = vk::ImageAspectFlagBits::eColor,
-            .baseMipLevel = 0,
-            .levelCount = 1,
-            .baseArrayLayer = 0,
-            .layerCount = VK_REMAINING_ARRAY_LAYERS,
-        };
-        const std::array pre_barriers{
-            vk::ImageMemoryBarrier{
-                .srcAccessMask = vk::AccessFlagBits::eNone,
-                .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
-                .oldLayout = vk::ImageLayout::eUndefined,
-                .newLayout = vk::ImageLayout::eTransferDstOptimal,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = swapchain_image,
-                .subresourceRange = color_range,
-            },
-            vk::ImageMemoryBarrier{
-                .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
-                .dstAccessMask = vk::AccessFlagBits::eTransferRead,
-                .oldLayout = vk::ImageLayout::eGeneral,
-                .newLayout = vk::ImageLayout::eTransferSrcOptimal,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = frame->image,
-                .subresourceRange = color_range,
-            },
-        };
-        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-                               vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
-                               {}, {}, pre_barriers);
-        const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
-        cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black, color_range);
-        const vk::MemoryBarrier clear_done{
-            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
-            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
-        };
-        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
-                               vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
-        
-        cmdbuf.blitImage(frame->image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
-                         vk::ImageLayout::eTransferDstOptimal,
-                         MakeImageBlitFit(frame->width, frame->height, extent.width, extent.height),
-                         vk::Filter::eLinear);
-        if (Ps4RtScreenshot::Consume() != 0) {
-            CaptureScreenshot(instance, scheduler, cmdbuf, *frame, Ps4RtScreenshot::TakeName());
-        }
-        // ps4rt: the settings menu / FPS counter over the frame, at display resolution.
-        const bool overlay = Ps4RtOverlay::Visible();
-        const std::array post_barriers{
-            vk::ImageMemoryBarrier{
-                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
-                .dstAccessMask = overlay ? vk::AccessFlagBits::eColorAttachmentRead |
-                                               vk::AccessFlagBits::eColorAttachmentWrite
-                                         : vk::AccessFlagBits::eNone,
-                .oldLayout = vk::ImageLayout::eTransferDstOptimal,
-                .newLayout = overlay ? vk::ImageLayout::eColorAttachmentOptimal
-                                     : vk::ImageLayout::ePresentSrcKHR,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = swapchain_image,
-                .subresourceRange = color_range,
-            },
-            vk::ImageMemoryBarrier{
-                .srcAccessMask = vk::AccessFlagBits::eTransferRead,
-                .dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
-                .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
-                .newLayout = vk::ImageLayout::eGeneral,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = frame->image,
-                .subresourceRange = color_range,
-            },
-        };
-        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-                               vk::PipelineStageFlagBits::eAllCommands,
-                               vk::DependencyFlagBits::eByRegion, {}, {}, post_barriers);
-        if (overlay) {
-            Ps4RtOverlay::Render(cmdbuf, swapchain.ImageView(), extent);
-            const vk::ImageMemoryBarrier to_present{
-                .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
-                .dstAccessMask = vk::AccessFlagBits::eNone,
-                .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
-                .newLayout = vk::ImageLayout::ePresentSrcKHR,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = swapchain_image,
-                .subresourceRange = color_range,
-            };
-            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
-                                   vk::PipelineStageFlagBits::eBottomOfPipe,
-                                   vk::DependencyFlagBits::eByRegion, {}, {}, to_present);
-        }
-    }
+    RecordPresentSlot(cmdbuf, frame->image, frame->width, frame->height, swapchain.Image(),
+                      swapchain.ImageView(), swapchain.GetExtent(), frame);
+
     if (EmulatorSettings.IsVkHostMarkersEnabled()) {
         cmdbuf.endDebugUtilsLabelEXT();
     }

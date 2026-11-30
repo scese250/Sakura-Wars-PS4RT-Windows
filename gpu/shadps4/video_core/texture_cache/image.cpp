@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "ps4rt_toggles.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <ranges>
 #include "common/assert.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
@@ -102,9 +105,41 @@ void UniqueImage::Destroy() {
 void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
     this->image_ci = image_ci;
     ASSERT(!image);
-    const VmaAllocationCreateInfo alloc_ci = {
+    // ps4rt: On low-VRAM GPUs (<= 4 GiB, e.g. GTX 1060 3 GB), keep render targets (color/depth
+    // attachments) and sparse images in fast device-local VRAM while routing non-attachment
+    // textures (such as BC1-BC7) to host-visible shared memory to avoid ErrorOutOfDeviceMemory.
+    static const bool low_vram = [this] {
+        if (const char* env = std::getenv("PS4RT_LOW_VRAM")) {
+            return env[0] != '0';
+        }
+        const VkPhysicalDeviceMemoryProperties* mem_props = nullptr;
+        vmaGetMemoryProperties(allocator, &mem_props);
+        if (!mem_props) {
+            return false;
+        }
+        VkDeviceSize device_local_bytes = 0;
+        for (u32 i = 0; i < mem_props->memoryHeapCount; ++i) {
+            if (mem_props->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+                device_local_bytes = std::max(device_local_bytes, mem_props->memoryHeaps[i].size);
+            }
+        }
+        constexpr VkDeviceSize FourGiB = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+        const bool small = device_local_bytes > 0 && device_local_bytes <= FourGiB;
+        if (small) {
+            std::printf("Memory: low-VRAM mode enabled (%.0f MiB device-local; routing non-attachment textures to shared RAM)\n",
+                        double(device_local_bytes) / (1024.0 * 1024.0));
+        }
+        return small;
+    }();
+    const bool is_attachment =
+        static_cast<bool>(image_ci.usage & (vk::ImageUsageFlagBits::eColorAttachment |
+                                            vk::ImageUsageFlagBits::eDepthStencilAttachment));
+    const bool is_sparse =
+        static_cast<bool>(image_ci.flags & vk::ImageCreateFlagBits::eSparseBinding);
+    VmaAllocationCreateInfo alloc_ci = {
         .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
-        .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+        .usage = (low_vram && !is_attachment && !is_sparse) ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST
+                                                            : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
         .requiredFlags = 0,
         .preferredFlags = 0,
         .pool = VK_NULL_HANDLE,
@@ -116,6 +151,12 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
     VmaAllocationInfo alloc_info{};
     VkResult result = vmaCreateImage(allocator, &image_ci_unsafe, &alloc_ci, &unsafe_image,
                                      &allocation, &alloc_info);
+    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+        alloc_ci.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+        alloc_ci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+        result = vmaCreateImage(allocator, &image_ci_unsafe, &alloc_ci, &unsafe_image,
+                                &allocation, &alloc_info);
+    }
     ASSERT_MSG(result == VK_SUCCESS, "Failed allocating image with error {}",
                vk::to_string(vk::Result{result}));
     image = vk::Image{unsafe_image};

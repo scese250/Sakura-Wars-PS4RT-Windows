@@ -63,6 +63,15 @@ public:
     /// Vertical field of view and near/far planes of the current camera.
     [[nodiscard]] float VerticalFov() const noexcept;
     [[nodiscard]] float Near() const noexcept;
+    /// World-space camera basis extracted from current.inv_view (for FSR 3 Frame Generation).
+    struct CameraBasis {
+        std::array<float, 3> position{0.0f, 0.0f, 0.0f};
+        std::array<float, 3> right{1.0f, 0.0f, 0.0f};
+        std::array<float, 3> up{0.0f, 1.0f, 0.0f};
+        std::array<float, 3> forward{0.0f, 0.0f, -1.0f};
+    };
+    [[nodiscard]] CameraBasis CurrentBasis() const noexcept;
+    [[nodiscard]] bool HasPreviousCamera() const noexcept { return previous.valid; }
     // Current projection, previous projection, and row Z of previous-view * inverse-view.
     [[nodiscard]] std::array<std::array<float, 4>, 3> TaaDepthParameters() const noexcept;
 

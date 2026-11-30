@@ -22,6 +22,7 @@
 
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
+#include "video_core/renderer_vulkan/vk_camera_motion.h"
 #include "video_core/renderer_vulkan/vk_dlss.h"
 #include "video_core/renderer_vulkan/vk_fsr4.h"
 #include "video_core/renderer_vulkan/host_passes/fsr_pass.h"
@@ -140,6 +141,29 @@ public:
         u32 width, height;
     };
     bool DisplayOverride(VAddr address, Display& display);
+
+    /// ps4rt: Snapshot of temporal inputs captured at the end of a 3D frame for FSR 3.1
+    /// Frame Generation (consumed by Presenter::PrepareFrame on the same draw thread).
+    struct FrameGenInputs {
+        bool valid = false;
+        vk::Image depth_image{};
+        vk::Format depth_format = vk::Format::eUndefined;
+        vk::ImageUsageFlags depth_usage{};
+        u32 depth_width = 0, depth_height = 0;
+        vk::Image motion_image{};
+        u32 render_width = 0, render_height = 0;
+        vk::Image hudless_image{};
+        vk::Format hudless_format = vk::Format::eUndefined;
+        u32 hudless_width = 0, hudless_height = 0;
+        std::array<float, 2> jitter{};
+        bool depth_inverted = false;
+        bool reset = false;
+        float near_plane = 0.1f;
+        float far_plane = 3000.0f;
+        float vertical_fov = 1.0f;
+        CameraMotion::CameraBasis camera_basis{};
+    };
+    bool TakeFrameGenInputs(FrameGenInputs& out);
 
     /// CUSA16429 profile seen this session; FSR dispatched on the previous frame.
     bool sakura_scene = false, resolved_last_frame = false;
@@ -368,6 +392,19 @@ private:
     vk::UniqueImageView extra_sharpen_view;
     u32 extra_sharpen_width = 0, extra_sharpen_height = 0;
     vk::UniqueImageView ui_storage_view;
+
+    // FSR 3.1 Frame Generation helper resources (allocated lazily when frame_gen is enabled).
+    void SnapshotHudlessForFrameGen(vk::CommandBuffer cmdbuf, u32 ow, u32 oh);
+    void CaptureFrameGenInputs();
+    void ReleaseFrameGenResources();
+    VideoCore::UniqueImage fg_motion_image;
+    vk::UniqueImageView fg_motion_view;
+    u32 fg_motion_width = 0, fg_motion_height = 0;
+    VideoCore::UniqueImage fg_hudless_image;
+    u32 fg_hudless_width = 0, fg_hudless_height = 0;
+    bool fg_hudless_ready = false;
+    bool fg_motion_recorded_this_frame = false;
+    FrameGenInputs fg_inputs{};
 };
 
 } // namespace Vulkan

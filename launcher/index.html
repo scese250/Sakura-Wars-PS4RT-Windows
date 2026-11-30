@@ -174,7 +174,8 @@
         game: "Game folder", update: "Update", browse: "Browse", chooseFolder: "Choose folder", remove: "Remove",
         output: "Output", window: "Window", windowed: "Windowed", borderless: "Borderless", fullscreen: "Fullscreen",
         scale: "Upscaling", original: "Original image", outlines: "Outlines", nativeLines: "Native", cutLines: "Off",
-        rate: "Frame rate", aniso: "Anisotropic, on restart", gameDefault: "Game", sharpness: "Sharpness",
+        rate: "Frame rate", frameGen: "Frame generation", frameGenOff: "Off", frameGenOn: "FSR 3.1",
+        aniso: "Anisotropic, on restart", gameDefault: "Game", sharpness: "Sharpness",
         pickerOpen: "Picker open.", pickFail: "Could not select.", dlcTaken: " DLC taken from the folder.",
         launching: "The game is starting. The log opens separately.", launchFail: "Could not start.",
         "picker-unavailable": "The Windows picker is not available here.",
@@ -193,7 +194,8 @@
         game: "Dossier du jeu", update: "Mise à jour", browse: "Parcourir", chooseFolder: "Choisir le dossier", remove: "Retirer",
         output: "Sortie", window: "Fenêtre", windowed: "Fenêtré", borderless: "Sans bordure", fullscreen: "Plein écran",
         scale: "Mise à l'échelle", original: "Image d'origine", outlines: "Contours", nativeLines: "Natifs", cutLines: "Coupés",
-        rate: "Cadence", aniso: "Anisotrope, au redémarrage", gameDefault: "Jeu", sharpness: "Netteté",
+        rate: "Cadence", frameGen: "Génération d'images", frameGenOff: "Désactivée", frameGenOn: "FSR 3.1",
+        aniso: "Anisotrope, au redémarrage", gameDefault: "Jeu", sharpness: "Netteté",
         pickerOpen: "Sélecteur ouvert.", pickFail: "Sélection impossible.", dlcTaken: " DLC pris dans le dossier.",
         launching: "Le jeu démarre. Le journal s'ouvre à part.", launchFail: "Lancement impossible.",
         "picker-unavailable": "Le sélecteur Windows n'est pas disponible ici.",
@@ -295,6 +297,7 @@
         choices(t("scale"), state.settings.upscaler, [{ id: "off", label: t("original") }, { id: "fsr3", label: "FSR 3.1" }, { id: "fsr4", label: "FSR 4" }], (id) => patch({ upscaler: id })),
         choices(t("outlines"), state.settings.outlines, [{ id: "0", label: t("nativeLines") }, { id: "2", label: t("cutLines") }], (id) => patch({ outlines: Number(id) })),
         choices(t("rate"), Number(state.settings.framerate) >= 60 ? 60 : 30, [{ id: "30", label: "30" }, { id: "60", label: "60" }], (id) => patch({ framerate: Number(id) })),
+        choices(t("frameGen"), state.settings.frameGen ? "1" : "0", [{ id: "0", label: t("frameGenOff") }, { id: "1", label: t("frameGenOn") }], (id) => patch({ frameGen: id === "1" })),
         choices(t("aniso"), state.settings.anisotropy, [0, 2, 4, 8, 16].map((n) => ({ id: String(n), label: n ? n + "×" : t("gameDefault") })), (id) => patch({ anisotropy: Number(id) }))
       );
       const sharpLabel = document.createElement("label");

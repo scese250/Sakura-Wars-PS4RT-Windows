@@ -35,6 +35,11 @@ struct Frame {
     VmaAllocation allocation;
     vk::Image image;
     vk::ImageView image_view;
+    VmaAllocation generated_allocation{};
+    vk::Image generated_image{};
+    vk::Format generated_format{};
+    bool has_generated{false};
+    bool generated_reset{false};
     vk::Fence present_done;
     vk::Semaphore ready_semaphore;
     u64 ready_tick;
@@ -50,6 +55,7 @@ enum SchedulerType {
 };
 
 class Rasterizer;
+class FrameGenerator;
 
 class Presenter {
 public:
@@ -110,6 +116,11 @@ private:
     Frame* GetRenderFrame();
 
     void RecreateFrame(Frame* frame, u32 width, u32 height);
+    void EnsureGeneratedImage(Frame* frame);
+    void RecordPresentSlot(vk::CommandBuffer cmdbuf, vk::Image src_image, u32 src_width,
+                           u32 src_height, vk::Image swapchain_image,
+                           vk::ImageView swapchain_view, vk::Extent2D extent,
+                           const Frame* screenshot_frame);
 
     void SetExpectedGameSize(s32 width, s32 height);
 
@@ -133,6 +144,7 @@ private:
     Swapchain swapchain;
     Runtime runtime;
     std::unique_ptr<Rasterizer> rasterizer;
+    std::unique_ptr<FrameGenerator> frame_generator;
     VideoCore::TextureCache& texture_cache;
     vk::UniqueCommandPool command_pool;
     std::vector<Frame> present_frames;

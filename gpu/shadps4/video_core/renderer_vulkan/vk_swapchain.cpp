@@ -129,6 +129,39 @@ bool Swapchain::AcquireNextImage() {
     return !needs_recreation;
 }
 
+bool Swapchain::AcquirePair(FfxVkFrameGenerationAcquiredPair& out_pair) {
+    if (image_count < 2 || image_acquired.size() < 2) {
+        out_pair = {};
+        return false;
+    }
+    const vk::Semaphore gen_sem = image_acquired[frame_index];
+    frame_index = (frame_index + 1) % image_count;
+    const vk::Semaphore real_sem = image_acquired[frame_index];
+    frame_index = (frame_index + 1) % image_count;
+
+    struct AcquireCtx {
+        vk::Device device;
+        vk::SwapchainKHR swapchain;
+    } ctx{instance.GetDevice(), swapchain};
+
+    const auto acquire_cb = [](void* user_data, VkSemaphore sem, uint32_t* out_idx) -> VkResult {
+        auto* c = static_cast<AcquireCtx*>(user_data);
+        const vk::Result r = c->device.acquireNextImageKHR(
+            c->swapchain, std::numeric_limits<u64>::max(), vk::Semaphore{sem}, VK_NULL_HANDLE,
+            out_idx);
+        return static_cast<VkResult>(r);
+    };
+
+    const VkResult res = ffxVkFrameGenerationAcquirePair(
+        acquire_cb, &ctx, static_cast<VkSemaphore>(gen_sem), static_cast<VkSemaphore>(real_sem),
+        image_count, &out_pair);
+    if (res == VK_SUBOPTIMAL_KHR || res == VK_ERROR_OUT_OF_DATE_KHR ||
+        res == VK_ERROR_SURFACE_LOST_KHR) {
+        needs_recreation = true;
+    }
+    return res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR;
+}
+
 bool Swapchain::Present() {
     const vk::PresentInfoKHR present_info = {
         .waitSemaphoreCount = 1,
@@ -147,6 +180,26 @@ bool Swapchain::Present() {
     }
 
     frame_index = (frame_index + 1) % image_count;
+
+    return !needs_recreation;
+}
+
+bool Swapchain::PresentImage(u32 idx) {
+    const vk::PresentInfoKHR present_info = {
+        .waitSemaphoreCount = 1,
+        .pWaitSemaphores = &present_ready[idx],
+        .swapchainCount = 1,
+        .pSwapchains = &swapchain,
+        .pImageIndices = &idx,
+    };
+
+    auto result = instance.GetPresentQueue().presentKHR(present_info);
+    if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR) {
+        needs_recreation = true;
+    } else {
+        ASSERT_MSG(result == vk::Result::eSuccess, "Swapchain presentation failed: {}",
+                   vk::to_string(result));
+    }
 
     return !needs_recreation;
 }
@@ -202,7 +255,19 @@ void Swapchain::FindPresentMode() {
 
     // ps4rt: VSync on is Fifo (no tearing, waits for the display); off is Mailbox when the
     // driver has it, else Immediate (tearing allowed), else Fifo.
+    // FSR 3.1 Frame Generation requires Fifo pacing for the generated->real presentation pair.
     vsync = Ps4RtSettings::Get().vsync;
+    frame_gen = Ps4RtSettings::Get().frame_gen;
+    if (frame_gen) {
+        std::vector<VkPresentModeKHR> raw_modes(modes.size());
+        for (size_t i = 0; i < modes.size(); ++i) {
+            raw_modes[i] = static_cast<VkPresentModeKHR>(modes[i]);
+        }
+        present_mode = static_cast<vk::PresentModeKHR>(ffxVkFrameGenerationSelectPresentMode(
+            true, vsync, raw_modes.data(), static_cast<uint32_t>(raw_modes.size())));
+        std::printf("Swapchain: Frame Generation on (%s)\n", vk::to_string(present_mode).c_str());
+        return;
+    }
     const auto has = [&](vk::PresentModeKHR mode) { return std::ranges::find(modes, mode) != modes.cend(); };
     present_mode = vsync ? vk::PresentModeKHR::eFifo
                    : has(vk::PresentModeKHR::eMailbox) ? vk::PresentModeKHR::eMailbox
@@ -212,11 +277,14 @@ void Swapchain::FindPresentMode() {
 }
 
 void Swapchain::UpdateVsync() {
-    if (Ps4RtSettings::Get().vsync == vsync) {
+    const bool want_vsync = Ps4RtSettings::Get().vsync;
+    const bool want_fg = Ps4RtSettings::Get().frame_gen;
+    const bool fg_changed = ffxVkFrameGenerationTransitionNeedsQuiescence(frame_gen, want_fg);
+    if (want_vsync == vsync && !fg_changed) {
         return;
     }
     if (const auto result = instance.GetDevice().waitIdle(); result != vk::Result::eSuccess) {
-        LOG_WARNING(Render_Vulkan, "Failed to wait for the device before a VSync change: {}",
+        LOG_WARNING(Render_Vulkan, "Failed to wait for the device before a swapchain mode change: {}",
                     vk::to_string(result));
     }
     FindPresentMode();
@@ -237,10 +305,17 @@ void Swapchain::SetSurfaceProperties() {
                                  std::min(capabilities.maxImageExtent.height, height));
     }
 
-    // Select number of images in swap chain, we prefer one buffer in the background to work on
-    image_count = capabilities.minImageCount + 1;
-    if (capabilities.maxImageCount > 0) {
-        image_count = std::min(image_count, capabilities.maxImageCount);
+    // Select number of images in swap chain. Frame Generation requires room for both
+    // generated and real images to be acquired simultaneously (minImageCount + 2).
+    if (frame_gen) {
+        const u32 requested = ffxVkFrameGenerationRequestedImageCount(
+            capabilities.minImageCount, capabilities.maxImageCount, true);
+        image_count = requested ? requested : capabilities.minImageCount;
+    } else {
+        image_count = capabilities.minImageCount + 1;
+        if (capabilities.maxImageCount > 0) {
+            image_count = std::min(image_count, capabilities.maxImageCount);
+        }
     }
 
     // Prefer identity transform if possible

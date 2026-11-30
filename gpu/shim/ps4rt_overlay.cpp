@@ -522,6 +522,22 @@ void FramerateRow() {
               "chosen rate, the game runs slower instead of skipping frames.");
 }
 
+void FrameGenRow() {
+    auto& s = Ps4RtSettings::Get();
+    static std::string fg_help;
+    fg_help = "AMD FSR 3.1 Frame Generation doubles the presented frame rate (e.g. 30 to 60 FPS) "
+              "using optical flow and motion vectors. Enforces VSync (FIFO) while active. Applies live.";
+    if (!s.frame_gen_supported) {
+        fg_help += " Unavailable on this GPU.";
+    }
+    if (const char* problem = s.frame_gen_problem.load()) {
+        fg_help += std::string(" ") + problem;
+    }
+    ImGui::BeginDisabled(!s.frame_gen_supported);
+    CheckRow("Frame generation", s.frame_gen, fg_help.c_str());
+    ImGui::EndDisabled();
+}
+
 // The game's post effects turned down, when the game has the hook (ps4rt_effects.h). Live.
 void GraphicsPresetRow() {
     auto& s = Ps4RtSettings::Get();
@@ -608,6 +624,7 @@ void CompactGraphics() {
                   Ps4RtGraphics::Anisotropies.data(), int(Ps4RtGraphics::Anisotropies.size()),
                   "Sharpens textures viewed at an angle. Works with FSR. Applies after restarting the game.");
         FramerateRow();
+        FrameGenRow();
         static const char* const outline_labels[] = {"Native", "Off"};
         static constexpr int outline_values[] = {0, 2};
         ChoiceRow("Outlines", s.outlines, outline_labels, outline_values, 2,
@@ -684,6 +701,7 @@ void PerformanceTab() {
     ImGui::SeparatorText("Live");
     if (BeginRows("##live")) {
         FramerateRow();
+        FrameGenRow();
         GraphicsPresetRow();
         static const char* const fps_labels[] = {"30", "60", "120", "240", "Unlimited"};
         ChoiceRow("Frame rate limit", s.fps_limit, fps_labels, G::FpsLimits.data(), int(G::FpsLimits.size()),

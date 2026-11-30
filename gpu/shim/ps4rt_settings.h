@@ -138,6 +138,11 @@ struct Values {
     /// DLSS (ps4rt_dlss.dll, NVIDIA RTX) is ready, or why not (null before the device exists).
     std::atomic<bool> dlss_supported{false};
     std::atomic<const char*> dlss_problem{nullptr};
+    /// AMD FSR 3.1 Frame Generation (Optical Flow + Frame Interpolation). Live.
+    std::atomic<bool> frame_gen{false};
+    std::atomic<bool> frame_gen_supported{false};
+    std::atomic<bool> frame_gen_active{false};
+    std::atomic<const char*> frame_gen_problem{nullptr};
 
     /// Startup settings for the explicit PS4RT_RENDER_RES compatibility patch only.
     int startup_preset = NativeAA;

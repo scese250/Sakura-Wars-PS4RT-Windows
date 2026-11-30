@@ -6,6 +6,7 @@
 #include <mutex>
 #include <vector>
 #include "common/types.h"
+#include "ffx_vk_framegeneration_presenter.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 
 namespace Frontend {
@@ -31,8 +32,14 @@ public:
     /// Acquires the next image in the swapchain.
     bool AcquireNextImage();
 
+    /// ps4rt: Acquires a generated->real swapchain image pair for FSR 3.1 Frame Generation.
+    bool AcquirePair(FfxVkFrameGenerationAcquiredPair& out_pair);
+
     /// Presents the current image and move to the next one
     bool Present();
+
+    /// ps4rt: Presents a specific acquired swapchain image index without advancing frame_index.
+    bool PresentImage(u32 idx);
 
     vk::SurfaceKHR GetSurface() const {
         return surface;
@@ -42,8 +49,16 @@ public:
         return images[image_index];
     }
 
+    vk::Image ImageAt(u32 idx) const {
+        return images[idx];
+    }
+
     vk::ImageView ImageView() const {
         return images_view[image_index];
+    }
+
+    vk::ImageView ImageViewAt(u32 idx) const {
+        return images_view[idx];
     }
 
     vk::SurfaceFormatKHR GetSurfaceFormat() const {
@@ -80,6 +95,14 @@ public:
 
     [[nodiscard]] vk::Semaphore GetPresentReadySemaphore() const {
         return present_ready[image_index];
+    }
+
+    [[nodiscard]] vk::Semaphore GetPresentReadySemaphoreAt(u32 idx) const {
+        return present_ready[idx];
+    }
+
+    [[nodiscard]] bool IsFrameGenActive() const {
+        return frame_gen;
     }
 
     bool HasHDR() const {
@@ -123,7 +146,8 @@ private:
     vk::SurfaceFormatKHR surface_format;
     vk::Format view_format;
     vk::PresentModeKHR present_mode;
-    bool vsync = true; ///< the setting present_mode was chosen for
+    bool vsync = true;     ///< the setting present_mode was chosen for
+    bool frame_gen = false; ///< whether swapchain is configured for FSR 3.1 Frame Generation
     vk::Extent2D extent;
     vk::SurfaceTransformFlagBitsKHR transform;
     vk::CompositeAlphaFlagBitsKHR composite_alpha;

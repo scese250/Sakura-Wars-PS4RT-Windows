@@ -182,7 +182,10 @@ target_compile_options(ps4rtgpu PRIVATE -Wno-deprecated-declarations -Wno-missin
 if (NOT WIN32)
     target_link_options(ps4rtgpu PRIVATE -Wl,--allow-shlib-undefined)
 endif()
-target_link_libraries(ps4rtgpu PRIVATE ffx-vulkan::portable ffx-vulkan::fsr4-v07-vulkan)
+target_link_libraries(ps4rtgpu PRIVATE
+    ffx-vulkan::portable
+    ffx-vulkan::framegeneration-presenter-policy
+    ffx-vulkan::fsr4-v07-vulkan)
 target_link_libraries(ps4rtgpu PUBLIC Vulkan::Headers fmt::fmt Boost::headers magic_enum::magic_enum
     tsl::robin_map GPUOpen::VulkanMemoryAllocator PkgConfig::XXHASH PkgConfig::SDL3 PkgConfig::FFMPEG miniz::miniz Zydis::Zydis sirit)
 target_include_directories(ps4rtgpu PRIVATE third_party/xbyak)
@@ -258,6 +261,11 @@ add_executable(graphics-settings-test EXCLUDE_FROM_ALL ../tests/test_graphics_se
 target_include_directories(graphics-settings-test PRIVATE shim)
 target_compile_options(graphics-settings-test PRIVATE -UNDEBUG)
 add_test(NAME graphics-settings COMMAND graphics-settings-test)
+add_executable(framegen-presenter-test EXCLUDE_FROM_ALL ../tests/test_framegen_presenter.cpp shim/ps4rt_settings.cpp)
+target_include_directories(framegen-presenter-test PRIVATE shim)
+target_compile_options(framegen-presenter-test PRIVATE -UNDEBUG)
+target_link_libraries(framegen-presenter-test PRIVATE ffx-vulkan::framegeneration-presenter-policy)
+add_test(NAME framegen-presenter COMMAND framegen-presenter-test)
 add_executable(framerate-test EXCLUDE_FROM_ALL ../tests/test_framerate.cpp shim/ps4rt_framerate.cpp shim/ps4rt_settings.cpp)
 target_include_directories(framerate-test PRIVATE shim)
 target_compile_options(framerate-test PRIVATE -UNDEBUG)

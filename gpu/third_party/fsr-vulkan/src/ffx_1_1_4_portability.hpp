@@ -192,11 +192,16 @@ using std::log2;
 
 #elif defined(__MINGW32__)
 
+#include <cmath>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
+#include <new>
+
+using std::floor;
+using std::log2;
 
 #ifndef _countof
 #define _countof(array) (sizeof(array) / sizeof((array)[0]))

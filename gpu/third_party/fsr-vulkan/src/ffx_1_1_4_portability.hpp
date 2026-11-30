@@ -190,4 +190,28 @@ inline int sprintf_s(char* destination, std::size_t destinationSize, const char*
 using std::floor;
 using std::log2;
 
+#elif defined(__MINGW32__)
+
+#include <cstdarg>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cwchar>
+
+#ifndef _countof
+#define _countof(array) (sizeof(array) / sizeof((array)[0]))
+#endif
+
+inline int ffx_mingw_swprintf_s(wchar_t* buf, std::size_t count, const wchar_t* fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    const int n = std::vswprintf(buf, count, fmt, args);
+    va_end(args);
+    return n;
+}
+#ifndef swprintf_s
+#define swprintf_s ffx_mingw_swprintf_s
+#endif
+
 #endif

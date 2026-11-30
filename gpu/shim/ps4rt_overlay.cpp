@@ -535,6 +535,11 @@ void FrameGenRow() {
     }
     ImGui::BeginDisabled(!s.frame_gen_supported);
     CheckRow("Frame generation", s.frame_gen, fg_help.c_str());
+    ImGui::BeginDisabled(!s.frame_gen);
+    CheckRow("Optical Flow only", s.frame_gen_optical_flow_only,
+             "Relies on Optical Flow instead of camera-only motion vectors, reducing ghosting on "
+             "character animations while keeping HUD separation. Applies live.");
+    ImGui::EndDisabled();
     ImGui::EndDisabled();
 }
 

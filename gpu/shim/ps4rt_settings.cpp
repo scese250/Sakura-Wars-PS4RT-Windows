@@ -120,6 +120,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.framerate = Ps4RtGraphics::ParseFramerate(i);
     } else if (key == "frame_gen") {
         v.frame_gen = i != 0;
+    } else if (key == "frame_gen_optical_flow_only") {
+        v.frame_gen_optical_flow_only = i != 0;
     } else if (key == "graphics_preset") {
         v.graphics_preset = std::clamp(i, 0, 3);
     } else if (key == "vibration") {
@@ -196,6 +198,7 @@ void Load() {
         {"PS4RT_ANISOTROPY", "anisotropy"},            {"PS4RT_VIBRATION", "vibration"},
         {"PS4RT_FRAMERATE", "framerate"},          {"PS4RT_GRAPHICS_PRESET", "graphics_preset"},
         {"PS4RT_FRAME_GEN", "frame_gen"},
+        {"PS4RT_FG_OPTICAL_FLOW_ONLY", "frame_gen_optical_flow_only"},
     };
     for (const auto& [env, key] : env_keys) {
         if (const char* value = std::getenv(env); value && value[0]) {
@@ -365,6 +368,7 @@ void Save() {
     std::fprintf(file, "outlines=%d\n", v.outlines.load());
     std::fprintf(file, "framerate=%d\n", v.framerate.load());
     std::fprintf(file, "frame_gen=%d\n", int(v.frame_gen.load()));
+    std::fprintf(file, "frame_gen_optical_flow_only=%d\n", int(v.frame_gen_optical_flow_only.load()));
     std::fprintf(file, "graphics_preset=%d\n", v.graphics_preset.load());
     std::fprintf(file, "fsr_jitter=%d\n", int(v.fsr_jitter.load()));
     // Pending game language for ps4rt_launch.py (a PS4 system language ID); -1 keeps the

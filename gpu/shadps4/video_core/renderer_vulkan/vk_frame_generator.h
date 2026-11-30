@@ -54,6 +54,7 @@ private:
     bool EnsureContext(u32 render_w, u32 render_h, u32 display_w, u32 display_h,
                        vk::Format src_format, vk::Format out_format, bool depth_inverted);
     bool EnsureHudlessStaging(u32 display_w, u32 display_h, vk::Format src_format);
+    bool EnsureOpticalFlowDummyInputs(vk::CommandBuffer cmdbuf, u32 render_w, u32 render_h);
 
     const Instance& instance;
     Scheduler& scheduler;
@@ -63,6 +64,7 @@ private:
     bool failed = false;
     bool needs_reset = true;
     bool announced = false;
+    bool last_of_only = false;
 
     u32 ctx_render_w = 0;
     u32 ctx_render_h = 0;
@@ -76,6 +78,12 @@ private:
     u32 hudless_staging_w = 0;
     u32 hudless_staging_h = 0;
     vk::Format hudless_staging_format = vk::Format::eUndefined;
+
+    VideoCore::UniqueImage dummy_depth;
+    VideoCore::UniqueImage dummy_motion;
+    u32 dummy_w = 0;
+    u32 dummy_h = 0;
+    bool dummy_initialized = false;
 
     u64 frame_id = 0;
     std::chrono::steady_clock::time_point last_frame{};

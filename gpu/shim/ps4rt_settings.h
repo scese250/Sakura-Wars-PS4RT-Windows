@@ -140,6 +140,7 @@ struct Values {
     std::atomic<const char*> dlss_problem{nullptr};
     /// AMD FSR 3.1 Frame Generation (Optical Flow + Frame Interpolation). Live.
     std::atomic<bool> frame_gen{false};
+    std::atomic<bool> frame_gen_optical_flow_only{true};
     std::atomic<bool> frame_gen_supported{false};
     std::atomic<bool> frame_gen_active{false};
     std::atomic<const char*> frame_gen_problem{nullptr};

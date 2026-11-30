@@ -78,7 +78,7 @@ vk::Format FrameGenerator::OutputFormat(bool is_hdr) const noexcept {
 }
 
 void FrameGenerator::Shutdown() {
-    if (!context && !hudless_staging) {
+    if (!context && !hudless_staging && !dummy_depth && !dummy_motion) {
         return;
     }
     scheduler.Finish();
@@ -90,6 +90,10 @@ void FrameGenerator::Shutdown() {
     hudless_staging_w = 0;
     hudless_staging_h = 0;
     hudless_staging_format = vk::Format::eUndefined;
+    dummy_depth.Destroy();
+    dummy_motion.Destroy();
+    dummy_w = dummy_h = 0;
+    dummy_initialized = false;
     ctx_render_w = ctx_render_h = 0;
     ctx_display_w = ctx_display_h = 0;
     ctx_src_format = vk::Format::eUndefined;
@@ -128,6 +132,95 @@ bool FrameGenerator::EnsureHudlessStaging(u32 display_w, u32 display_h, vk::Form
     hudless_staging_w = display_w;
     hudless_staging_h = display_h;
     hudless_staging_format = src_format;
+    return true;
+}
+
+bool FrameGenerator::EnsureOpticalFlowDummyInputs(vk::CommandBuffer cmdbuf, u32 render_w,
+                                                  u32 render_h) {
+    if (dummy_depth && dummy_motion && dummy_w == render_w && dummy_h == render_h &&
+        dummy_initialized) {
+        return true;
+    }
+    if (!dummy_depth || !dummy_motion || dummy_w != render_w || dummy_h != render_h) {
+        scheduler.Finish();
+        dummy_depth.Destroy();
+        dummy_motion.Destroy();
+        dummy_depth = VideoCore::UniqueImage(instance.GetDevice(), instance.GetAllocator());
+        dummy_depth.Create(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = vk::Format::eR32Sfloat,
+            .extent = {render_w, render_h, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        });
+        dummy_motion = VideoCore::UniqueImage(instance.GetDevice(), instance.GetAllocator());
+        dummy_motion.Create(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = vk::Format::eR16G16Sfloat,
+            .extent = {render_w, render_h, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        });
+        dummy_w = render_w;
+        dummy_h = render_h;
+        dummy_initialized = false;
+    }
+    const vk::ImageSubresourceRange color_range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+    const std::array<vk::ImageMemoryBarrier2, 2> to_clear{{
+        {.srcStageMask = vk::PipelineStageFlagBits2::eNone,
+         .srcAccessMask = vk::AccessFlagBits2::eNone,
+         .dstStageMask = vk::PipelineStageFlagBits2::eClear,
+         .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+         .oldLayout = vk::ImageLayout::eUndefined,
+         .newLayout = vk::ImageLayout::eGeneral,
+         .image = vk::Image(dummy_depth),
+         .subresourceRange = color_range},
+        {.srcStageMask = vk::PipelineStageFlagBits2::eNone,
+         .srcAccessMask = vk::AccessFlagBits2::eNone,
+         .dstStageMask = vk::PipelineStageFlagBits2::eClear,
+         .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+         .oldLayout = vk::ImageLayout::eUndefined,
+         .newLayout = vk::ImageLayout::eGeneral,
+         .image = vk::Image(dummy_motion),
+         .subresourceRange = color_range},
+    }};
+    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(to_clear.size()),
+                             .pImageMemoryBarriers = to_clear.data()});
+    cmdbuf.clearColorImage(vk::Image(dummy_depth), vk::ImageLayout::eGeneral,
+                           vk::ClearColorValue{std::array<float, 4>{1.0f, 0.0f, 0.0f, 0.0f}},
+                           color_range);
+    cmdbuf.clearColorImage(vk::Image(dummy_motion), vk::ImageLayout::eGeneral,
+                           vk::ClearColorValue{std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f}},
+                           color_range);
+    const std::array<vk::ImageMemoryBarrier2, 2> to_read{{
+        {.srcStageMask = vk::PipelineStageFlagBits2::eClear,
+         .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+         .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+         .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+         .oldLayout = vk::ImageLayout::eGeneral,
+         .newLayout = vk::ImageLayout::eGeneral,
+         .image = vk::Image(dummy_depth),
+         .subresourceRange = color_range},
+        {.srcStageMask = vk::PipelineStageFlagBits2::eClear,
+         .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+         .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+         .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+         .oldLayout = vk::ImageLayout::eGeneral,
+         .newLayout = vk::ImageLayout::eGeneral,
+         .image = vk::Image(dummy_motion),
+         .subresourceRange = color_range},
+    }};
+    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(to_read.size()),
+                             .pImageMemoryBarriers = to_read.data()});
+    dummy_initialized = true;
     return true;
 }
 
@@ -216,10 +309,22 @@ FrameGenerator::RecordResult FrameGenerator::Record(
         return out;
     }
 
+    const bool of_only = Ps4RtSettings::Get().frame_gen_optical_flow_only.load();
+    if (of_only != last_of_only) {
+        last_of_only = of_only;
+        needs_reset = true;
+        announced = false;
+    }
+
+    const bool use_depth_inverted = of_only ? false : inputs.depth_inverted;
     if (!EnsureContext(inputs.render_width, inputs.render_height, display_width, display_height,
-                       current_format, output_format, inputs.depth_inverted)) {
+                       current_format, output_format, use_depth_inverted)) {
         OnSkippedFrame();
         return out;
+    }
+
+    if (of_only) {
+        EnsureOpticalFlowDummyInputs(cmdbuf, inputs.render_width, inputs.render_height);
     }
 
     const auto now = std::chrono::steady_clock::now();
@@ -302,16 +407,19 @@ FrameGenerator::RecordResult FrameGenerator::Record(
     cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(pre_barriers.size()),
                              .pImageMemoryBarriers = pre_barriers.data()});
 
-    const float cam_near = std::isfinite(inputs.near_plane) && inputs.near_plane > 0.0001f
-                               ? inputs.near_plane
-                               : 0.1f;
-    const float cam_far = std::isfinite(inputs.far_plane) && inputs.far_plane > cam_near + 0.01f
-                              ? inputs.far_plane
-                              : std::max(cam_near + 100.0f, 3000.0f);
-    const float cam_fov = std::isfinite(inputs.vertical_fov) && inputs.vertical_fov > 0.05f &&
-                                  inputs.vertical_fov < 3.0f
-                              ? inputs.vertical_fov
-                              : 1.0f;
+    const float cam_near = of_only ? 0.1f
+                                   : (std::isfinite(inputs.near_plane) && inputs.near_plane > 0.0001f
+                                          ? inputs.near_plane
+                                          : 0.1f);
+    const float cam_far = of_only ? 1000.0f
+                                  : (std::isfinite(inputs.far_plane) && inputs.far_plane > cam_near + 0.01f
+                                         ? inputs.far_plane
+                                         : std::max(cam_near + 100.0f, 3000.0f));
+    const float cam_fov = of_only ? 1.0f
+                                  : (std::isfinite(inputs.vertical_fov) && inputs.vertical_fov > 0.05f &&
+                                             inputs.vertical_fov < 3.0f
+                                         ? inputs.vertical_fov
+                                         : 1.0f);
     const FfxVkPortableTransferFunction transfer =
         is_hdr ? FFX_VK_PORTABLE_TRANSFER_FUNCTION_PQ : FFX_VK_PORTABLE_TRANSFER_FUNCTION_SRGB;
     const float min_lum = 0.0f;
@@ -337,16 +445,42 @@ FrameGenerator::RecordResult FrameGenerator::Record(
     FfxVkPortableFrameGenerationPrepareInfo prepare_info{};
     prepare_info.structSize = sizeof(prepare_info);
     prepare_info.commandBuffer = cmdbuf;
-    prepare_info.depth = DescribeImage(inputs.depth_image, inputs.depth_format, inputs.depth_width,
-                                       inputs.depth_height, inputs.depth_usage,
-                                       vk::ImageAspectFlagBits::eDepth,
-                                       FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
-    prepare_info.motionVectors = DescribeImage(
-        inputs.motion_image, vk::Format::eR16G16Sfloat, inputs.render_width, inputs.render_height,
-        vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
-        vk::ImageAspectFlagBits::eColor, FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
+    if (of_only) {
+        prepare_info.depth = DescribeImage(
+            vk::Image(dummy_depth), vk::Format::eR32Sfloat, inputs.render_width, inputs.render_height,
+            vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+            vk::ImageAspectFlagBits::eColor, FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
+        prepare_info.motionVectors = DescribeImage(
+            vk::Image(dummy_motion), vk::Format::eR16G16Sfloat, inputs.render_width,
+            inputs.render_height,
+            vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+            vk::ImageAspectFlagBits::eColor, FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
+        prepare_info.jitterOffset = {0.0f, 0.0f};
+        prepare_info.cameraPosition = {0.0f, 0.0f, 0.0f};
+        prepare_info.cameraUp = {0.0f, 1.0f, 0.0f};
+        prepare_info.cameraRight = {1.0f, 0.0f, 0.0f};
+        prepare_info.cameraForward = {0.0f, 0.0f, 1.0f};
+    } else {
+        prepare_info.depth = DescribeImage(inputs.depth_image, inputs.depth_format, inputs.depth_width,
+                                           inputs.depth_height, inputs.depth_usage,
+                                           vk::ImageAspectFlagBits::eDepth,
+                                           FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
+        prepare_info.motionVectors = DescribeImage(
+            inputs.motion_image, vk::Format::eR16G16Sfloat, inputs.render_width, inputs.render_height,
+            vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
+            vk::ImageAspectFlagBits::eColor, FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
+        prepare_info.jitterOffset = {inputs.jitter[0], inputs.jitter[1]};
+        prepare_info.cameraPosition = {inputs.camera_basis.position[0],
+                                       inputs.camera_basis.position[1],
+                                       inputs.camera_basis.position[2]};
+        prepare_info.cameraUp = {inputs.camera_basis.up[0], inputs.camera_basis.up[1],
+                                 inputs.camera_basis.up[2]};
+        prepare_info.cameraRight = {inputs.camera_basis.right[0], inputs.camera_basis.right[1],
+                                    inputs.camera_basis.right[2]};
+        prepare_info.cameraForward = {inputs.camera_basis.forward[0], inputs.camera_basis.forward[1],
+                                      inputs.camera_basis.forward[2]};
+    }
     prepare_info.renderSize = {inputs.render_width, inputs.render_height};
-    prepare_info.jitterOffset = {inputs.jitter[0], inputs.jitter[1]};
     prepare_info.motionVectorScale = {1.0f, 1.0f};
     prepare_info.frameTimeMilliseconds = frame_ms;
     prepare_info.cameraNear = cam_near;
@@ -356,14 +490,6 @@ FrameGenerator::RecordResult FrameGenerator::Record(
     prepare_info.minLuminance = min_lum;
     prepare_info.maxLuminance = max_lum;
     prepare_info.transferFunction = transfer;
-    prepare_info.cameraPosition = {inputs.camera_basis.position[0], inputs.camera_basis.position[1],
-                                   inputs.camera_basis.position[2]};
-    prepare_info.cameraUp = {inputs.camera_basis.up[0], inputs.camera_basis.up[1],
-                             inputs.camera_basis.up[2]};
-    prepare_info.cameraRight = {inputs.camera_basis.right[0], inputs.camera_basis.right[1],
-                                inputs.camera_basis.right[2]};
-    prepare_info.cameraForward = {inputs.camera_basis.forward[0], inputs.camera_basis.forward[1],
-                                  inputs.camera_basis.forward[2]};
     prepare_info.reset = do_reset ? VK_TRUE : VK_FALSE;
     prepare_info.frameId = this_frame_id;
 
@@ -456,9 +582,9 @@ FrameGenerator::RecordResult FrameGenerator::Record(
 
     if (!announced && !do_reset) {
         announced = true;
-        std::printf("FrameGen: FSR 3.1 interpolating (%ux%u -> %ux%u, hudless=%s)\n",
+        std::printf("FrameGen: FSR 3.1 interpolating (%ux%u -> %ux%u, hudless=%s, mode=%s)\n",
                     inputs.render_width, inputs.render_height, display_width, display_height,
-                    hudless_src ? "yes" : "no");
+                    hudless_src ? "yes" : "no", of_only ? "optical-flow" : "camera-mv");
     }
 
     needs_reset = false;

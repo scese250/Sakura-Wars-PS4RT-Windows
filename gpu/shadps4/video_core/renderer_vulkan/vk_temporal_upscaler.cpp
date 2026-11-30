@@ -2766,7 +2766,7 @@ void TemporalUpscaler::CaptureFrameGenInputs() {
 
     const float sign = Ps4RtToggle::Disabled(1u << 26) ? -1.0f : 1.0f;
     fg_inputs.valid = true;
-    fg_inputs.depth_image = depth.image;
+    fg_inputs.depth_image = depth.GetImage();
     fg_inputs.depth_format = depth.info.pixel_format;
     fg_inputs.depth_usage = depth.usage_flags;
     fg_inputs.depth_width = depth_w;

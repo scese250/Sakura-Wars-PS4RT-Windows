@@ -2782,7 +2782,9 @@ void TemporalUpscaler::CaptureFrameGenInputs() {
     }
     fg_inputs.jitter = {sign * jitter[0], sign * jitter[1]};
     fg_inputs.depth_inverted = camera_motion.DepthInverted();
-    fg_inputs.reset = reset || !camera_motion.HasPreviousCamera();
+    // Do not tie Frame Generation reset to TemporalUpscaler::reset, which stays true whenever
+    // the upscaler is Off; FrameGenerator tracks its own history/skip/context resets.
+    fg_inputs.reset = !camera_motion.HasPreviousCamera();
     fg_inputs.near_plane = camera_motion.Near();
     fg_inputs.far_plane =
         Ps4RtSettings::Get().CompactGraphicsMenu() ? camera_motion.Far() : 3000.0f;

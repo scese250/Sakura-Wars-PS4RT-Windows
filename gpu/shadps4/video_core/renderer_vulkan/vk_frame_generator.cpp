@@ -454,9 +454,9 @@ FrameGenerator::RecordResult FrameGenerator::Record(
     cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(post_barriers.size()),
                              .pImageMemoryBarriers = post_barriers.data()});
 
-    if (!announced) {
+    if (!announced && !do_reset) {
         announced = true;
-        std::printf("FrameGen: FSR 3.1 active (%ux%u -> %ux%u, hudless=%s)\n",
+        std::printf("FrameGen: FSR 3.1 interpolating (%ux%u -> %ux%u, hudless=%s)\n",
                     inputs.render_width, inputs.render_height, display_width, display_height,
                     hudless_src ? "yes" : "no");
     }
